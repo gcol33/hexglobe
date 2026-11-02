@@ -21,11 +21,11 @@ A globe from `hexify::hex_globe()` is an HTML widget that draws itself in the br
 
 hexglobe supports:
 
-- **Globes as PNG files.** `hexify::hex_globe_png()` renders a globe widget to a PNG file, and a globe takes a few hundredths of a second once the graphics device is open.
-- **Vulkan, Direct3D 12 and Metal.** The renderer draws on whichever of these the machine has, and `gpu_adapter()` names the graphics card in use.
+- **Globes as PNG files.** `hexify::hex_globe_png()` renders a globe widget to a PNG file of a chosen size.
+- **Vulkan, Direct3D 12 and Metal.** The renderer draws on whichever graphics API wgpu finds on the machine, and `gpu_adapter()` names the graphics card and API in use.
 - **Images as data.** `render_scene()` returns the pixels as red, green, blue and alpha bytes, and `write_png()` and `read_png()` move them to and from PNG files.
 
-The image matches the widget's to within the anti-aliasing of edges, because both run the same shader and pipelines.
+The shader and the pipeline layout are read from the hexify widget at render time, so hexglobe draws what the widget draws, and a change to the widget's drawing reaches hexglobe without a change here.
 
 ## Installation
 
@@ -68,7 +68,7 @@ The build runs `cargo` to compile the Rust library with wgpu and its other Rust 
 ```{r globe}
 library(hexify)
 
-grid <- hex_grid(resolution = 3, aperture = 3)
+grid <- hex_grid(resolution = 3)
 globe <- hex_globe(grid)
 hex_globe_png(globe, "globe.png")
 ```
@@ -90,7 +90,7 @@ The adapter is picked once per session, preferring a discrete graphics card. The
 ## Documentation
 
 - [Interactive Globe](https://gillescolling.com/hexify/articles/globe.html): the globe widget of hexify, which hexglobe draws offscreen.
-- The help pages `?render_scene`, `?gpu_adapter`, `?write_png` and `?read_png` describe each function, including the layout of a scene.
+- The help pages, listed by `help(package = "hexglobe")`, describe each function, including the layout of a scene.
 
 ## Getting help
 
