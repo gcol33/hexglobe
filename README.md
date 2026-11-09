@@ -11,26 +11,32 @@ MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.or
 
 hexglobe draws the interactive globes of
 [hexify](https://gillescolling.com/hexify/), such as a hexagon grid over
-the continents, as PNG images from R, with no browser.
+the continents, as PNG images and SVG drawings from R, with no browser.
 
 A globe from `hexify::hex_globe()` is an HTML widget that draws itself
 in the browser through WebGPU. hexglobe draws the same globe offscreen
 on the graphics card through [wgpu](https://wgpu.rs), the Rust
 implementation of WebGPU, with the widget’s own shader and pipelines,
-and returns the image as pixels or a PNG file. hexify calls it from
-`hex_globe_png()`, so you can save globes from a script or a report and
-choose their size in pixels.
+and returns the image as pixels or a PNG file. It also draws the same
+view on the CPU as vector paths, for an SVG file that needs no graphics
+card. hexify calls it from `hex_globe_png()` and `hex_globe_svg()`, so
+you can save globes from a script or a report and choose their size in
+pixels.
 
 hexglobe supports:
 
 - **Globes as PNG files.** `hexify::hex_globe_png()` renders a globe
   widget to a PNG file of a chosen size.
+- **Globes as SVG files.** `hexify::hex_globe_svg()` writes the same
+  view as vector paths: each layer is one path per colour and its lines
+  are polylines, hidden behind the globe as the graphics card hides
+  them.
 - **Vulkan, Direct3D 12 and Metal.** The renderer draws on whichever
   graphics API wgpu finds on the machine, and `gpu_adapter()` names the
   graphics card and API in use.
 - **Images as data.** `render_scene()` returns the pixels as red, green,
-  blue and alpha bytes, and `write_png()` and `read_png()` move them to
-  and from PNG files.
+  blue and alpha bytes, `write_png()` and `read_png()` move them to and
+  from PNG files, and `render_svg()` returns the SVG text of a scene.
 
 The shader and the pipeline layout are read from the hexify widget at
 render time, so hexglobe draws what the widget draws, and a change to
@@ -76,8 +82,9 @@ dynamic loader and threads libraries.
 
 1.  Build a grid with `hexify::hex_grid()` and a globe widget with
     `hexify::hex_globe()`.
-2.  Save the globe as a PNG file with `hexify::hex_globe_png()`, which
-    draws it through hexglobe.
+2.  Save the globe as a PNG file with `hexify::hex_globe_png()` or as an
+    SVG file with `hexify::hex_globe_svg()`, which draw it through
+    hexglobe.
 3.  Check which graphics card drew it with `gpu_adapter()`.
 
 ``` r
@@ -86,15 +93,17 @@ library(hexify)
 grid <- hex_grid(resolution = 3)
 globe <- hex_globe(grid)
 hex_globe_png(globe, "globe.png")
+hex_globe_svg(globe, "globe.svg", background = "white")
 ```
 
 <p align="center">
 
-<img src="man/figures/README-globe.png" alt="Globe centred on Africa and Europe, with land in grey, an aperture 3 grid of resolution 3 drawn as blue hexagons, and the edges of the icosahedron faces as black lines" width="400">
+<img src="man/figures/README-globe.svg" alt="Globe centred on Africa and Europe, with land in grey, an aperture 3 grid of resolution 3 drawn as blue hexagons, and the edges of the icosahedron faces as black lines" width="400">
 </p>
 
-The image is 800 by 800 pixels; the `width`, `height` and `scale`
-arguments of `hex_globe_png()` set its size.
+The globe above is the SVG file. Both files are 800 by 800 pixels; the
+`width` and `height` arguments set their size, and `scale` the pixels of
+the PNG image per pixel of the view.
 
 ``` r
 hexglobe::gpu_adapter()
@@ -150,7 +159,7 @@ hexglobe is licensed under MIT.
 
 ``` text
 Colling G (2026). _hexglobe: Render 'hexify' Globes on the Graphics
-Card Without a Browser_. R package version 0.1.0,
+Card Without a Browser_. R package version 0.2.0,
 <https://github.com/gcol33/hexglobe>.
 ```
 
@@ -161,7 +170,7 @@ BibTeX:
   title = {hexglobe: Render 'hexify' Globes on the Graphics Card Without a Browser},
   author = {Gilles Colling},
   year = {2026},
-  note = {R package version 0.1.0},
+  note = {R package version 0.2.0},
   url = {https://github.com/gcol33/hexglobe},
 }
 ```

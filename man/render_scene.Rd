@@ -25,6 +25,9 @@ A scene is a list of
 \item{shader}{the WGSL source, one string;}
 \item{camera}{the camera uniform, 112 32-bit floats as a raw vector;}
 \item{width, height}{the image size in pixels;}
+\item{background}{optional, the colour behind the globe as four 32-bit
+floats (red, green, blue, alpha from 0 to 1) in a raw vector; without
+it the background is clear;}
 \item{layers}{the layers in drawing order, each a list with \code{kind}
 (0 an opaque mesh, 1 a blended mesh coloured by value, 2 the cells of
 an ISEA grid, 3 polylines), \code{count} (indices of a mesh, segments

@@ -93,3 +93,73 @@ test_that("a malformed scene is refused with the renderer's reason", {
   scene$shader <- "not wgsl"
   expect_error(render_scene(scene), "refused")
 })
+
+# An orthographic camera looking down -z at the square from -1 to 1, the
+# image `side` pixels wide, the surface folded onto the sphere.
+camera_xy <- function(side) {
+  f32(c(1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 0,
+        0, 0, 1, 1,  side, side, 0, 1,  0, 0, 1, 1,  rep(0, 4), rep(0, 80)))
+}
+
+# Points at z, seven floats each: the same place on the solid and the
+# sphere, face 0.
+at_z <- function(xy, z) {
+  f32(as.vector(rbind(xy[, 1], xy[, 2], z, xy[, 1], xy[, 2], z, 0)))
+}
+
+layer_uniform <- function(color, width = 0, ramped = FALSE) {
+  f32(c(color, 0, width, 0, ramped, rep(0, 4)))
+}
+
+square <- cbind(c(-0.5, 0.5, 0.5, -0.5), c(-0.5, -0.5, 0.5, 0.5))
+
+test_that("an SVG drawing joins a layer's triangles and hides what lies behind", {
+  ocean <- list(kind = 0L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
+                pos = at_z(square, 0), item = writeBin(integer(4), raw(), size = 4L),
+                index = writeBin(c(0L, 1L, 2L, 0L, 2L, 3L), raw(), size = 4L))
+  line <- function(z, color) {
+    list(kind = 3L, count = 1L, uniform = layer_uniform(color, width = 2),
+         points = at_z(rbind(c(-0.9, 0), c(0.9, 0)), z),
+         segment = writeBin(0L, raw(), size = 4L))
+  }
+  scene <- list(camera = camera_xy(100), width = 100L, height = 100L,
+                background = f32(c(1, 1, 1, 1)),
+                layers = list(ocean, line(-0.5, c(1, 0, 0, 1)), line(0.5, c(0, 1, 0, 0.5))))
+  svg <- render_svg(scene)
+  expect_match(svg, "^<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"")
+  expect_match(svg, "<rect width=\"100\" height=\"100\" fill=\"#ffffff\"/>", fixed = TRUE)
+  # The two triangles are one ring, the outline of the square.
+  fill <- regmatches(svg, regexpr("<path d=\"[^\"]*\" fill=\"#0000ff\"/>", svg))
+  expect_length(fill, 1L)
+  expect_equal(lengths(regmatches(fill, gregexpr("[ML]", fill))), 4L)
+  expect_match(fill, "d=\"M25 75L25 25L75 25L75 75Z\"", fixed = TRUE)
+  # The red line lies behind the square and is hidden where the square
+  # covers it, the green one in front is drawn whole.
+  expect_match(svg, "stroke=\"#00ff00\" stroke-opacity=\"0.502\" stroke-width=\"2\"", fixed = TRUE)
+  red <- regmatches(svg, regexpr("<path d=\"[^\"]*\"[^>]*stroke=\"#ff0000\"", svg))
+  expect_length(red, 1L)
+  red_x <- as.numeric(unlist(regmatches(red, gregexpr("(?<=[ML])[-0-9.]+", red, perl = TRUE))))
+  expect_false(any(red_x > 25.5 & red_x < 74.5))
+  green <- regmatches(svg, regexpr("d=\"[^\"]*\"(?=[^>]*#00ff00)", svg, perl = TRUE))
+  expect_equal(green, "d=\"M5 50L95 50\"")
+})
+
+test_that("an SVG drawing colours cells by value and refuses cells found per pixel", {
+  cells <- list(kind = 1L, count = 6L, uniform = layer_uniform(c(0.5, 0.5, 0.5, 1), ramped = TRUE),
+                pos = at_z(square, 0), item = writeBin(c(0L, 0L, 0L, 1L), raw(), size = 4L),
+                index = writeBin(c(0L, 1L, 2L, 3L, 0L, 2L), raw(), size = 4L),
+                values = f32(c(0, -1)), ramp = f32(c(1, 0, 0, 1, 0, 0, 1, 1)))
+  scene <- list(camera = camera_xy(100), width = 100L, height = 100L, layers = list(cells))
+  svg <- render_svg(scene)
+  # Value 0 is the first colour of the ramp; a negative value is missing
+  # and takes the layer's colour.
+  expect_match(svg, "fill=\"#ff0000\"", fixed = TRUE)
+  expect_match(svg, "fill=\"#808080\"", fixed = TRUE)
+  expect_no_match(svg, "<rect")
+  scene$layers[[1]]$kind <- 2L
+  expect_error(render_svg(scene), "found per pixel")
+  scene$layers[[1]]$kind <- 7L
+  expect_error(render_svg(scene), "kind 7")
+  scene$camera <- f32(1:4)
+  expect_error(render_svg(scene), "112 floats")
+})

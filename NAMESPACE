@@ -3,5 +3,6 @@
 export(gpu_adapter)
 export(read_png)
 export(render_scene)
+export(render_svg)
 export(write_png)
 useDynLib(hexglobe, .registration = TRUE)

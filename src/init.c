@@ -38,6 +38,7 @@ typedef struct {
   uint32_t height;
   const HgLayer *layers;
   size_t n_layers;
+  HgBuf background;
 } HgScene;
 
 typedef struct {
@@ -49,6 +50,7 @@ typedef struct {
 } HgResult;
 
 extern int hexglobe_render(const HgScene *scene, HgResult *out);
+extern int hexglobe_render_svg(const HgScene *scene, HgResult *out);
 extern int hexglobe_adapter(HgResult *out);
 extern int hexglobe_png_encode(HgBuf rgba, uint32_t width, uint32_t height, HgResult *out);
 extern int hexglobe_png_decode(HgBuf file, HgResult *out);
@@ -151,10 +153,22 @@ static SEXP take(int status, HgResult *res) {
   return out;
 }
 
-static SEXP C_render(SEXP scene) {
+// A result's bytes as one UTF-8 string.
+static SEXP text(SEXP result) {
+  PROTECT(result);
+  SEXP bytes = VECTOR_ELT(result, 0);
+  SEXP chars = PROTECT(Rf_mkCharLenCE((const char *) RAW(bytes), (int) XLENGTH(bytes), CE_UTF8));
+  SEXP s = Rf_ScalarString(chars);
+  UNPROTECT(2);
+  return s;
+}
+
+// The scene list as the renderer reads it. The buffers point into R's
+// vectors, which `scene` keeps alive for the call.
+static HgScene read_scene(SEXP scene) {
   if (TYPEOF(scene) != VECSXP) Rf_error("scene must be a list");
   SEXP shader = get(scene, "shader");
-  if (TYPEOF(shader) != STRSXP || Rf_xlength(shader) != 1) {
+  if (!Rf_isNull(shader) && (TYPEOF(shader) != STRSXP || Rf_xlength(shader) != 1)) {
     Rf_error("scene$shader must be a single string");
   }
   SEXP layers = get(scene, "layers");
@@ -179,27 +193,42 @@ static SEXP C_render(SEXP scene) {
     o->points = buf(get(l, "points"), "a layer's points");
     o->segment = buf(get(l, "segment"), "a layer's segment");
   }
-  const char *code = CHAR(STRING_ELT(shader, 0));
   HgScene s;
-  s.shader.ptr = (const uint8_t *) code;
-  s.shader.len = strlen(code);
+  s.shader.ptr = NULL;
+  s.shader.len = 0;
+  if (!Rf_isNull(shader)) {
+    const char *code = CHAR(STRING_ELT(shader, 0));
+    s.shader.ptr = (const uint8_t *) code;
+    s.shader.len = strlen(code);
+  }
   s.camera = buf(get(scene, "camera"), "scene$camera");
   s.width = count(get(scene, "width"), "scene$width");
   s.height = count(get(scene, "height"), "scene$height");
   s.layers = ls;
   s.n_layers = (size_t) n;
+  s.background = buf(get(scene, "background"), "scene$background");
+  if (s.background.len != 0 && s.background.len != 16) {
+    Rf_error("scene$background must be four 32-bit floats");
+  }
+  return s;
+}
+
+static SEXP C_render(SEXP scene) {
+  HgScene s = read_scene(scene);
+  if (s.shader.len == 0) Rf_error("scene$shader must be a single string");
   HgResult res;
   return take(hexglobe_render(&s, &res), &res);
 }
 
+static SEXP C_render_svg(SEXP scene) {
+  HgScene s = read_scene(scene);
+  HgResult res;
+  return text(take(hexglobe_render_svg(&s, &res), &res));
+}
+
 static SEXP C_adapter(void) {
   HgResult res;
-  SEXP out = PROTECT(take(hexglobe_adapter(&res), &res));
-  SEXP bytes = VECTOR_ELT(out, 0);
-  SEXP text = PROTECT(Rf_mkCharLenCE((const char *) RAW(bytes), (int) XLENGTH(bytes), CE_UTF8));
-  SEXP s = Rf_ScalarString(text);
-  UNPROTECT(2);
-  return s;
+  return text(take(hexglobe_adapter(&res), &res));
 }
 
 static SEXP C_png_encode(SEXP rgba, SEXP width, SEXP height) {
@@ -215,6 +244,7 @@ static SEXP C_png_decode(SEXP file) {
 
 static const R_CallMethodDef calls[] = {
   {"C_render", (DL_FUNC) &C_render, 1},
+  {"C_render_svg", (DL_FUNC) &C_render_svg, 1},
   {"C_adapter", (DL_FUNC) &C_adapter, 0},
   {"C_png_encode", (DL_FUNC) &C_png_encode, 3},
   {"C_png_decode", (DL_FUNC) &C_png_decode, 1},

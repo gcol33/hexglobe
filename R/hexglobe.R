@@ -13,6 +13,9 @@
 #'   \item{shader}{the WGSL source, one string;}
 #'   \item{camera}{the camera uniform, 112 32-bit floats as a raw vector;}
 #'   \item{width, height}{the image size in pixels;}
+#'   \item{background}{optional, the colour behind the globe as four 32-bit
+#'     floats (red, green, blue, alpha from 0 to 1) in a raw vector; without
+#'     it the background is clear;}
 #'   \item{layers}{the layers in drawing order, each a list with \code{kind}
 #'     (0 an opaque mesh, 1 a blended mesh coloured by value, 2 the cells of
 #'     an ISEA grid, 3 polylines), \code{count} (indices of a mesh, segments
@@ -36,6 +39,31 @@
 #' @export
 render_scene <- function(scene) {
   image(.Call(C_render, scene))
+}
+
+#' Draw a globe scene as an SVG drawing
+#'
+#' Draws a scene as vector paths on the CPU, with no graphics card: every
+#' point is placed and projected as the shader's vertex stages place it, the
+#' opaque meshes hide what lies behind them as the depth test does, and each
+#' layer becomes one path per colour, its triangles joined into the outline
+#' of their union, and its lines joined into polylines.
+#' \code{hexify::hex_globe_svg()} is the usual way in.
+#'
+#' The scene is the one \code{\link{render_scene}} draws, with one
+#' difference: the cells of an ISEA grid, which the graphics card finds per
+#' pixel (layer kind 2), are given as a mesh coloured by value (kind 1) and
+#' their borders as polylines (kind 3). The shader is not read and may be
+#' left out. Lines are as wide as on the graphics card, and fade out where
+#' the cells they bound shrink below a few pixels in the same way.
+#'
+#' @inheritParams render_scene
+#'
+#' @return The SVG file's text, one string.
+#'
+#' @export
+render_svg <- function(scene) {
+  .Call(C_render_svg, scene)
 }
 
 #' The graphics adapter scenes are drawn on

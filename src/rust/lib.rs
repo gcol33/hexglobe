@@ -5,7 +5,10 @@
 //! inst/htmlwidgets/hex_globe.js, built on the shader the scene carries,
 //! hexify's inst/wgsl/globe.wgsl. The frame is drawn into a multisampled
 //! texture, resolved, read back and handed over as straight-alpha RGBA.
+//! The same scene is drawn as an SVG drawing on the CPU by svg.rs.
 //! Everything crosses the boundary as a C ABI, called from src/init.c.
+
+mod svg;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, CString};
@@ -92,6 +95,29 @@ pub struct HgScene {
     pub height: u32,
     pub layers: *const HgLayer,
     pub n_layers: usize,
+    /// Four floats, straight-alpha RGBA, or empty for a clear background.
+    pub background: HgBuf,
+}
+
+impl HgScene {
+    fn layers(&self) -> &[HgLayer] {
+        if self.layers.is_null() || self.n_layers == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.layers, self.n_layers) }
+        }
+    }
+
+    /// The background, premultiplied, as the frame is cleared to it.
+    fn clear_color(&self) -> wgpu::Color {
+        let b = self.background.bytes();
+        if b.len() != 16 {
+            return wgpu::Color::TRANSPARENT;
+        }
+        let f: Vec<f64> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect();
+        let a = f[3].clamp(0.0, 1.0);
+        wgpu::Color { r: f[0] * a, g: f[1] * a, b: f[2] * a, a }
+    }
 }
 
 /// Bytes allocated here, or an error message; released by hexglobe_free().
@@ -148,13 +174,18 @@ fn guarded<F: FnOnce() -> Result<(Vec<u8>, u32, u32), String>>(out: *mut HgResul
 pub extern "C" fn hexglobe_render(scene: *const HgScene, out: *mut HgResult) -> i32 {
     guarded(out, || {
         let scene = unsafe { &*scene };
-        let layers = if scene.layers.is_null() || scene.n_layers == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(scene.layers, scene.n_layers) }
-        };
-        let rgba = render(scene, layers)?;
+        let rgba = render(scene, scene.layers())?;
         Ok((rgba, scene.width, scene.height))
+    })
+}
+
+/// The globe as the text of an SVG file, drawn on the CPU.
+#[no_mangle]
+pub extern "C" fn hexglobe_render_svg(scene: *const HgScene, out: *mut HgResult) -> i32 {
+    guarded(out, || {
+        let scene = unsafe { &*scene };
+        let text = svg::render_svg(scene, scene.layers())?;
+        Ok((text, scene.width, scene.height))
     })
 }
 
@@ -562,7 +593,7 @@ fn render(scene: &HgScene, layers: &[HgLayer]) -> Result<Vec<u8>, String> {
                 view: &msaa_view,
                 depth_slice: None,
                 resolve_target: Some(&target_view),
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(scene.clear_color()), store: wgpu::StoreOp::Discard },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
