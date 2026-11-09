@@ -74,7 +74,14 @@ hex_globe_png(globe, "globe.png")
 ```
 
 ```{r globe-show, echo = FALSE}
-invisible(file.rename("globe.png", "man/figures/README-globe.png"))
+img <- hexglobe::read_png("globe.png")
+px <- matrix(as.integer(img$rgba), nrow = 4)
+a <- px[4, ] / 255
+px[1:3, ] <- round(sweep(px[1:3, , drop = FALSE], 2, a, `*`) + 255 * (1 - rep(a, each = 3)))
+px[4, ] <- 255L
+img$rgba <- as.raw(px)
+hexglobe::write_png(img, "man/figures/README-globe.png")
+invisible(file.remove("globe.png"))
 ```
 
 <p align="center"><img src="man/figures/README-globe.png" alt="Globe centred on Africa and Europe, with land in grey, an aperture 3 grid of resolution 3 drawn as blue hexagons, and the edges of the icosahedron faces as black lines" width="400"></p>
