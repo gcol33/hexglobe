@@ -6,7 +6,7 @@
 \alias{hexglobe-package}
 \title{hexglobe: Render 'hexify' Globes on the Graphics Card Without a Browser}
 \description{
-Draws the globes of the 'hexify' package offscreen on the graphics card through 'wgpu', the 'Rust' implementation of 'WebGPU', with the same shader and pipelines as the 'hexify' globe widget, and returns the image as pixels or a PNG file. 'hexify' calls it from hex_globe_png(); no browser is needed.
+Draws the globes of the 'hexify' package offscreen on the graphics card through 'wgpu', the Rust implementation of 'WebGPU', with the same shader and pipelines as the 'hexify' globe widget, and returns the image as pixels or a PNG file. The same view is also drawn on the CPU as vector paths, for an SVG file that needs no graphics card. 'hexify' calls it from hex_globe_png() and hex_globe_svg(); no browser is needed.
 }
 \author{
 \strong{Maintainer}: Gilles Colling \email{gilles.colling051@gmail.com} (\href{https://orcid.org/0000-0003-3070-6066}{ORCID}) [copyright holder]
