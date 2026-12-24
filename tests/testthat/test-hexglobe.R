@@ -92,6 +92,10 @@ test_that("a malformed scene is refused with the renderer's reason", {
   scene$layers <- list()
   scene$shader <- "not wgsl"
   expect_error(render_scene(scene), "refused")
+  # A refused shader is refused for the same reason every time.
+  reason <- function() tryCatch(render_scene(scene), error = conditionMessage)
+  expect_match(reason(), "create_shader_module")
+  expect_identical(reason(), reason())
 })
 
 # An orthographic camera looking down -z at the square from -1 to 1, the
@@ -162,4 +166,45 @@ test_that("an SVG drawing colours cells by value and refuses cells found per pix
   expect_error(render_svg(scene), "kind 7")
   scene$camera <- f32(1:4)
   expect_error(render_svg(scene), "112 floats")
+})
+
+test_that("an SVG drawing keeps the shape of curves with points closer than it thins", {
+  # A circle of radius 40 pixels, its points 0.013 pixels apart.
+  n <- 20000L
+  turn <- seq(0, 2 * pi, length.out = n + 1L)
+  rim <- cbind(0.8 * cos(turn), 0.8 * sin(turn))
+  off_circle <- function(path) {
+    xy <- as.numeric(unlist(regmatches(path, gregexpr("[-0-9.]+", path))))
+    xy <- matrix(xy, ncol = 2, byrow = TRUE)
+    expect_gt(nrow(xy), 20)
+    # No kept point lies off the circle, and no chord between two of them
+    # cuts more than the thinning allows inside it.
+    step <- sqrt(rowSums((xy - xy[c(2:nrow(xy), 1), ])^2))
+    c(max(abs(sqrt(rowSums((xy - 50)^2)) - 40)), 40 - sqrt(40^2 - max(step)^2 / 4))
+  }
+  circle <- list(kind = 3L, count = n, uniform = layer_uniform(c(1, 0, 0, 1), width = 1),
+                 points = at_z(rim, 0), segment = writeBin(0:(n - 1L), raw(), size = 4L))
+  disc <- list(kind = 1L, count = 3L * n, uniform = layer_uniform(c(0, 0, 1, 1)),
+               pos = at_z(rbind(c(0, 0), rim[-1, ]), 0),
+               item = writeBin(integer(n + 1L), raw(), size = 4L),
+               index = writeBin(as.vector(rbind(0L, 1:n, c(2:n, 1L))), raw(), size = 4L))
+  scene <- list(camera = camera_xy(100), width = 100L, height = 100L,
+                layers = list(disc, circle))
+  svg <- render_svg(scene)
+  line <- regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=\" fill=\"none\")", svg, perl = TRUE))
+  fill <- regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=\" fill=\"#0000ff\")", svg, perl = TRUE))
+  expect_length(line, 1L)
+  expect_length(fill, 1L)
+  expect_lt(max(off_circle(line)), 0.2)
+  expect_lt(max(off_circle(sub("Z$", "", fill))), 0.2)
+})
+
+test_that("a scene that cannot be read or held is refused, not the session ended", {
+  expect_error(render_svg(list(1)), "scene\\$layers must be a list")
+  expect_error(render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
+                               layers = list(list(3L)))),
+               "kind must be a single number")
+  expect_error(render_svg(list(camera = camera_xy(100), width = 4e9, height = 4e9,
+                               layers = list())),
+               "too large")
 })
