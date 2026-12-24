@@ -216,21 +216,45 @@ test_that("a scene that cannot be read or held is refused, not the session ended
 })
 
 test_that("an SVG drawing larger than its depth grid hides what lies behind", {
-  side <- 1e5
   ocean <- list(kind = 0L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
                 pos = at_z(square, 0), item = writeBin(integer(4), raw(), size = 4L),
                 index = writeBin(c(0L, 1L, 2L, 0L, 2L, 3L), raw(), size = 4L))
   behind <- list(kind = 3L, count = 1L, uniform = layer_uniform(c(1, 0, 0, 1), width = 2),
                  points = at_z(rbind(c(-0.9, 0), c(0.9, 0)), -0.5),
                  segment = writeBin(0L, raw(), size = 4L))
-  svg <- render_svg(list(camera = camera_xy(side), width = side, height = side,
-                         layers = list(ocean, behind)))
-  expect_match(svg, "d=\"M25000 75000L25000 25000L75000 25000L75000 75000Z\"", fixed = TRUE)
-  red <- regmatches(svg, regexpr("<path d=\"[^\"]*\"[^>]*stroke=\"#ff0000\"", svg))
-  red_x <- as.numeric(unlist(regmatches(red, gregexpr("(?<=[ML])[-0-9.]+", red, perl = TRUE))))
-  # The line is cut where the square begins, to within a few cells of the
-  # grid, each of them 24 pixels wide.
-  expect_equal(sort(red_x), c(5000, 25000, 75000, 95000), tolerance = 100 / 25000)
+  # A depth per pixel is 120 GB at the first size, 48 TB at the second and
+  # more than can be addressed at the third.
+  for (side in c(1e5, 2e6, 4e9)) {
+    taken <- system.time(
+      svg <- render_svg(list(camera = camera_xy(side), width = side, height = side,
+                             layers = list(ocean, behind)))
+    )[["elapsed"]]
+    fill <- regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=Z\" fill=\"#0000ff\")", svg, perl = TRUE))
+    expect_length(fill, 1L)
+    expect_equal(corners(fill) / side,
+                 rbind(c(0.25, 0.75), c(0.25, 0.25), c(0.75, 0.25), c(0.75, 0.75)))
+    red <- regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=\"[^>]*stroke=\"#ff0000\")", svg, perl = TRUE))
+    expect_length(red, 1L)
+    # The line is cut where the square begins, to within a cell of the grid,
+    # which is 4096 cells wide.
+    expect_lt(max(abs(corners(red)[, 1] / side - c(0.05, 0.25, 0.75, 0.95))), 1 / 4096)
+    # The line is read once per cell or so, not once per pixel, which at the
+    # largest size takes minutes.
+    expect_lt(taken, 30)
+  }
+})
+
+test_that("a line wholly hidden in an SVG drawing leaves no path", {
+  ocean <- list(kind = 0L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
+                pos = at_z(square, 0), item = writeBin(integer(4), raw(), size = 4L),
+                index = writeBin(c(0L, 1L, 2L, 0L, 2L, 3L), raw(), size = 4L))
+  hidden <- list(kind = 3L, count = 1L, uniform = layer_uniform(c(1, 0, 0, 1), width = 2),
+                 points = at_z(rbind(c(-0.3, 0), c(0.3, 0)), -0.5),
+                 segment = writeBin(0L, raw(), size = 4L))
+  svg <- render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
+                         layers = list(ocean, hidden)))
+  expect_match(svg, "fill=\"#0000ff\"", fixed = TRUE)
+  expect_no_match(svg, "stroke")
 })
 
 test_that("an SVG drawing thins only points beside the run that replaces them", {

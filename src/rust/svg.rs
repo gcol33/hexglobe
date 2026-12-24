@@ -346,7 +346,7 @@ impl Depth {
     fn new(w: u32, h: u32) -> Depth {
         let (iw, ih) = (w as f64, h as f64);
         let k = (DEPTH_CELLS as f64 / (iw * ih)).sqrt().min(1.0);
-        let gw = ((iw * k) as usize).clamp(1, w as usize);
+        let gw = ((iw * k) as usize).clamp(1, (w as usize).min(DEPTH_CELLS));
         let gh = (DEPTH_CELLS / gw).clamp(1, h as usize);
         Depth { w: gw, h: gh, sx: gw as f64 / iw, sy: gh as f64 / ih, z: Vec::new(), owner: Vec::new(), planes: Vec::new() }
     }
@@ -408,6 +408,11 @@ impl Depth {
             }
         }
         Ok(())
+    }
+
+    /// How far apart two points of the image are, in cells.
+    fn cells_between(&self, a: Screen, b: Screen) -> f64 {
+        ((b.x - a.x) * self.sx).hypot((b.y - a.y) * self.sy)
     }
 
     /// Whether a point passes the depth test. The surface's depth at the
@@ -852,11 +857,13 @@ fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
 }
 
 /// The visible parts of the piece of line from `a` to `b`, as fractions of
-/// it in order: the depth test is read along the line on screen, and a
-/// change of side is found by halving.
+/// it in order: the depth test is read along the line on screen, every
+/// other cell of the depth grid, and a change of side is found by halving.
 fn visible_spans(depth: &Depth, a: Screen, b: Screen) -> Vec<(f64, f64)> {
-    let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
-    let steps = (len / 2.0).ceil().max(1.0) as usize;
+    if depth.z.is_empty() {
+        return vec![(0.0, 1.0)];
+    }
+    let steps = (depth.cells_between(a, b) / 2.0).ceil().max(1.0) as usize;
     let seen: Vec<bool> = (0..=steps).map(|k| depth.passes(Screen::lerp(a, b, k as f64 / steps as f64))).collect();
     // The change of side between two samples, the first of them on the
     // side `inside_at_lo`: the end of the visible part there.
@@ -968,6 +975,9 @@ fn line_paths(out: &mut String, cam: &Camera, depth: &Depth, layer: &HgLayer, st
 
     let c = rgba8(style.color);
     for Strokes { opacity: a8, lines } in groups {
+        if lines.is_empty() {
+            continue;
+        }
         let mut d = String::new();
         for line in lines {
             let line = thin(&line, false, THIN_PX);
