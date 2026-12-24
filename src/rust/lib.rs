@@ -476,11 +476,19 @@ fn render(scene: &HgScene, layers: &[HgLayer]) -> Result<Vec<u8>, String> {
     let device = gpu.device.clone();
     let queue = gpu.queue.clone();
 
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // Pipelines are kept for the next scene on the same shader only where
+    // the graphics card took them.
     if gpu.pipelines.as_ref().map(|p| p.shader.as_slice() != shader).unwrap_or(true) {
         let code = std::str::from_utf8(shader).map_err(|_| "the shader is not UTF-8".to_string())?;
-        gpu.pipelines = Some(Pipelines { shader: shader.to_vec(), list: build_pipelines(&device, code) });
+        gpu.pipelines = None;
+        let building = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let list = build_pipelines(&device, code);
+        if let Some(err) = pollster::block_on(building.pop()) {
+            return Err(format!("the graphics card refused the scene: {}", err));
+        }
+        gpu.pipelines = Some(Pipelines { shader: shader.to_vec(), list });
     }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipelines = &gpu.pipelines.as_ref().unwrap().list;
 
     let usage_uniform = wgpu::BufferUsages::UNIFORM;
