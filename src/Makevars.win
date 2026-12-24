@@ -7,8 +7,12 @@ all: $(SHLIB)
 
 $(SHLIB): $(STATLIB)
 
-$(STATLIB):
+# cargo knows which Rust sources the library is built from and rebuilds it
+# only when one changed, so it is asked on every build.
+$(STATLIB): FORCE
 	PATH="$(USERPROFILE)/.cargo/bin:$$PATH" && rustc --version && cargo --version && \
 	MAKEFLAGS= cargo build -j 2 --release --locked --target $(TARGET) --manifest-path=rust/Cargo.toml --target-dir=rust/target
 
-.PHONY: all
+FORCE:
+
+.PHONY: all FORCE
