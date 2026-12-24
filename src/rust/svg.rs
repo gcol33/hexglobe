@@ -215,9 +215,16 @@ struct Depth {
 const NO_TRIANGLE: u32 = u32::MAX;
 
 impl Depth {
-    fn new(w: u32, h: u32) -> Depth {
-        let n = w as usize * h as usize;
-        Depth { w: w as usize, h: h as usize, z: vec![f64::INFINITY; n], owner: vec![NO_TRIANGLE; n], planes: Vec::new() }
+    fn new(w: u32, h: u32) -> Result<Depth, String> {
+        let too_large = || "the image is too large for a depth at every one of its pixels".to_string();
+        let n = (w as usize).checked_mul(h as usize).ok_or_else(too_large)?;
+        let mut z: Vec<f64> = Vec::new();
+        let mut owner: Vec<u32> = Vec::new();
+        z.try_reserve_exact(n).map_err(|_| too_large())?;
+        owner.try_reserve_exact(n).map_err(|_| too_large())?;
+        z.resize(n, f64::INFINITY);
+        owner.resize(n, NO_TRIANGLE);
+        Ok(Depth { w: w as usize, h: h as usize, z, owner, planes: Vec::new() })
     }
 
     fn fill(&mut self, a: Screen, b: Screen, c: Screen) {
@@ -339,32 +346,93 @@ fn xy(out: &mut String, cmd: char, p: (f64, f64)) {
     let _ = write!(out, "{}{} {}", cmd, num(p.0, 1), num(p.1, 1));
 }
 
-/// Drops the points of a ring or polyline that lie within `tol` pixels of
-/// the line between their neighbours.
+/// The points dropped since the last one kept, `a`, as what they ask of the
+/// next point kept: the farthest of them from `a`, and the directions from
+/// `a` that pass within the tolerance of every one of them, as angles from
+/// `base`, the direction of the first of them farther than the tolerance.
+struct Dropped {
+    reach: f64,
+    base: Option<f64>,
+    lo: f64,
+    hi: f64,
+}
+
+/// An angle brought into -pi to pi.
+fn wrap(angle: f64) -> f64 {
+    let t = std::f64::consts::TAU;
+    angle - t * (angle / t).round()
+}
+
+impl Dropped {
+    fn new() -> Dropped {
+        Dropped { reach: 0.0, base: None, lo: 0.0, hi: 0.0 }
+    }
+
+    fn add(&mut self, a: (f64, f64), p: (f64, f64), tol: f64) {
+        let (dx, dy) = (p.0 - a.0, p.1 - a.1);
+        let d = (dx * dx + dy * dy).sqrt();
+        self.reach = self.reach.max(d);
+        if d <= tol {
+            return;
+        }
+        let (angle, half) = (dy.atan2(dx), (tol / d).asin());
+        match self.base {
+            None => {
+                self.base = Some(angle);
+                self.lo = -half;
+                self.hi = half;
+            }
+            Some(base) => {
+                let rel = wrap(angle - base);
+                self.lo = self.lo.max(rel - half);
+                self.hi = self.hi.min(rel + half);
+            }
+        }
+    }
+
+    /// Whether every dropped point lies within `tol` of the straight run
+    /// from `a` to `b`.
+    fn along(&self, a: (f64, f64), b: (f64, f64), tol: f64) -> bool {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d <= tol {
+            return self.reach <= tol;
+        }
+        if self.reach > d + tol {
+            return false;
+        }
+        match self.base {
+            None => true,
+            Some(base) => {
+                let rel = wrap(dy.atan2(dx) - base);
+                self.lo <= rel && rel <= self.hi
+            }
+        }
+    }
+}
+
+/// Drops points of a ring or polyline, each within `tol` pixels of the
+/// straight run between the points kept on either side of it.
 fn thin(points: &[(f64, f64)], closed: bool, tol: f64) -> Vec<(f64, f64)> {
     if points.len() < 3 {
         return points.to_vec();
     }
     let mut out: Vec<(f64, f64)> = Vec::with_capacity(points.len());
     let n = points.len();
-    for i in 0..n {
+    out.push(points[0]);
+    let mut dropped = Dropped::new();
+    for i in 1..n {
         let p = points[i];
-        let last = !closed && i == n - 1;
-        if out.is_empty() || last {
+        if !closed && i == n - 1 {
             out.push(p);
-            continue;
+            break;
         }
         let a = *out.last().unwrap();
         let b = if i + 1 < n { points[i + 1] } else { out[0] };
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let l = (dx * dx + dy * dy).sqrt();
-        let off = if l > 0.0 {
-            ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / l
-        } else {
-            ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt()
-        };
-        if off > tol {
+        dropped.add(a, p, tol);
+        if !dropped.along(a, b, tol) {
             out.push(p);
+            dropped = Dropped::new();
         }
     }
     out
@@ -689,7 +757,7 @@ pub fn render_svg(scene: &HgScene, layers: &[HgLayer]) -> Result<Vec<u8>, String
         return Err("the image needs a positive width and height".to_string());
     }
     let cam = Camera::read(scene.camera.bytes())?;
-    let mut depth = Depth::new(w, h);
+    let mut depth = Depth::new(w, h)?;
     let mut out = String::new();
     let _ = writeln!(
         out,
