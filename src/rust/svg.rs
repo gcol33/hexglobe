@@ -2,9 +2,10 @@
 //!
 //! Every point is placed and projected the way the vertex stages of hexify's
 //! inst/wgsl/globe.wgsl place it (fold_point(), construction_point(),
-//! to_clip()). The opaque meshes (kind 0) fill a depth buffer at the image's
-//! pixels in drawing order, as they fill the graphics card's; a triangle or
-//! a piece of line is kept where it passes that depth test. The kept
+//! to_clip()), and cut to the depths and the image the graphics card keeps.
+//! The opaque meshes (kind 0) fill a depth buffer over the image in drawing
+//! order, as they fill the graphics card's; a triangle or a piece of line is
+//! kept where it passes that depth test. The kept
 //! triangles of a layer are joined, per colour, into the outline of their
 //! union, so that a layer is one path per colour with no seams between its
 //! triangles, and the kept pieces of a layer's lines are joined into
@@ -44,12 +45,98 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 /// Little-endian 32-bit floats.
-fn f32s(bytes: &[u8]) -> Vec<f64> {
-    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect()
+pub(crate) fn f32s(bytes: &[u8]) -> Vec<f64> {
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c) as f64).collect()
 }
 
 fn u32s(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+}
+
+/// A point in clip space, as to_clip() gives it.
+type Clip = [f64; 4];
+
+/// A half-space of clip space: the points whose coordinates, weighted by
+/// these four, sum to zero or more.
+type Plane = [f64; 4];
+
+fn side(plane: &Plane, c: &Clip) -> f64 {
+    plane[0] * c[0] + plane[1] * c[1] + plane[2] * c[2] + plane[3] * c[3]
+}
+
+/// A point of the scene and where to_clip() puts it. to_clip() is linear in
+/// the point, so a point between two of them lies between them in both.
+#[derive(Clone, Copy)]
+struct Point {
+    world: V3,
+    clip: Clip,
+}
+
+impl Point {
+    fn lerp(a: Point, b: Point, t: f64) -> Point {
+        let mut clip = [0.0; 4];
+        for (k, c) in clip.iter_mut().enumerate() {
+            *c = a.clip[k] * (1.0 - t) + b.clip[k] * t;
+        }
+        Point { world: mix(a.world, b.world, t), clip }
+    }
+
+    fn finite(&self) -> bool {
+        self.clip.iter().all(|v| v.is_finite())
+    }
+
+    /// Whether the point is ahead of the camera and inside every plane.
+    fn inside(&self, planes: &[Plane]) -> bool {
+        self.clip[3] > 0.0 && planes.iter().all(|p| side(p, &self.clip) >= 0.0)
+    }
+}
+
+/// The part of a convex polygon inside every plane. A corner made on an
+/// edge is found from the edge's end inside the plane towards the one
+/// outside, so that two polygons sharing the edge are cut at the same point.
+fn clip_polygon(mut poly: Vec<Point>, planes: &[Plane]) -> Vec<Point> {
+    for plane in planes {
+        let d: Vec<f64> = poly.iter().map(|p| side(plane, &p.clip)).collect();
+        if d.iter().all(|&v| v >= 0.0) {
+            continue;
+        }
+        let n = poly.len();
+        let mut cut = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if d[i] >= 0.0 {
+                cut.push(poly[i]);
+            }
+            if (d[i] >= 0.0) != (d[j] >= 0.0) {
+                let (a, b) = if d[i] >= 0.0 { (i, j) } else { (j, i) };
+                cut.push(Point::lerp(poly[a], poly[b], d[a] / (d[a] - d[b])));
+            }
+        }
+        poly = cut;
+    }
+    poly
+}
+
+/// The part of the segment from `a` to `b` inside every plane, as fractions
+/// of it.
+fn clip_segment(a: &Point, b: &Point, planes: &[Plane]) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for plane in planes {
+        let (da, db) = (side(plane, &a.clip), side(plane, &b.clip));
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            t0 = t0.max(da / (da - db));
+        } else if db < 0.0 {
+            t1 = t1.min(da / (da - db));
+        }
+    }
+    if t0 < t1 {
+        Some((t0, t1))
+    } else {
+        None
+    }
 }
 
 /// The Camera uniform of globe.wgsl.
@@ -145,29 +232,58 @@ impl Camera {
         }
     }
 
-    /// to_clip(), divided through: the point in image pixels from the top
-    /// left and its depth, or None behind a perspective camera.
-    fn project(&self, p: V3) -> Option<Screen> {
+    /// to_clip().
+    fn clip(&self, p: V3) -> Clip {
         let (vw, vh) = (self.viewport[0], self.viewport[1]);
         let side = vw.min(vh);
         let kx = side / vw / self.frame[2];
         let ky = side / vh / self.frame[2];
-        let (x, y, z, w, per_unit) = if self.perspective {
+        if self.perspective {
             let rel = sub(p, self.eye);
             let z = -dot(rel, self.back);
             let x = (self.frame[3] * dot(rel, self.right) - self.frame[0] * z) * kx;
             let y = (self.frame[3] * dot(rel, self.up) - self.frame[1] * z) * ky;
             let (near, far) = (self.viewport[2], self.viewport[3]);
-            (x, y, far * (z - near) / (far - near), z, far * near / ((far - near) * z * z))
+            [x, y, far * (z - near) / (far - near), z]
         } else {
             let x = (dot(p, self.right) - self.frame[0]) * kx;
             let y = (dot(p, self.up) - self.frame[1]) * ky;
-            (x, y, 0.5 - 0.25 * dot(p, self.back), 1.0, 0.25)
-        };
-        if w <= 0.0 {
-            return None;
+            [x, y, 0.5 - 0.25 * dot(p, self.back), 1.0]
         }
-        Some(Screen { x: (x / w + 1.0) * 0.5 * vw, y: (1.0 - y / w) * 0.5 * vh, z: z / w, per_unit })
+    }
+
+    fn point(&self, world: V3) -> Point {
+        Point { world, clip: self.clip(world) }
+    }
+
+    /// A clip-space point ahead of the camera, divided through: the point in
+    /// image pixels from the top left and its depth.
+    fn screen(&self, c: Clip) -> Screen {
+        let (vw, vh) = (self.viewport[0], self.viewport[1]);
+        let w = c[3];
+        let per_unit = if self.perspective {
+            let (near, far) = (self.viewport[2], self.viewport[3]);
+            far * near / ((far - near) * w * w)
+        } else {
+            0.25
+        };
+        Screen { x: (c[0] / w + 1.0) * 0.5 * vw, y: (1.0 - c[1] / w) * 0.5 * vh, z: c[2] / w, per_unit }
+    }
+
+    /// What the graphics card keeps of clip space, the depths from the near
+    /// to the far plane and the image, the image here widened by `margin`
+    /// pixels on every side.
+    fn kept(&self, margin: f64) -> [Plane; 6] {
+        let mx = 1.0 + 2.0 * margin / self.viewport[0];
+        let my = 1.0 + 2.0 * margin / self.viewport[1];
+        [
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0, 1.0],
+            [1.0, 0.0, 0.0, mx],
+            [-1.0, 0.0, 0.0, mx],
+            [0.0, 1.0, 0.0, my],
+            [0.0, -1.0, 0.0, my],
+        ]
     }
 }
 
@@ -201,12 +317,19 @@ const DEPTH_SLACK: f64 = 0.01;
 /// of a pixel.
 const THIN_PX: f64 = 0.1;
 
-/// The opaque meshes drawn so far: at the centre of every pixel, the depth
-/// of the nearest triangle there and that triangle's depth as a plane over
-/// the image, which reads its depth between pixel centres.
+/// The opaque meshes drawn so far, over a grid of cells on the image: at
+/// the centre of every cell, the depth of the nearest triangle there and
+/// that triangle's depth as a plane over the image, which reads its depth
+/// between cell centres. A cell is a pixel up to DEPTH_CELLS pixels; a
+/// larger image is covered by that many cells of several pixels each, so
+/// that the grid's memory does not grow with the size a drawing is
+/// written at.
 struct Depth {
     w: usize,
     h: usize,
+    /// Cells per pixel across and down.
+    sx: f64,
+    sy: f64,
     z: Vec<f64>,
     owner: Vec<u32>,
     planes: Vec<[f64; 3]>,
@@ -214,35 +337,57 @@ struct Depth {
 
 const NO_TRIANGLE: u32 = u32::MAX;
 
+/// The most cells of the depth grid: an image of 4096 by 4096 pixels.
+const DEPTH_CELLS: usize = 1 << 24;
+
 impl Depth {
-    fn new(w: u32, h: u32) -> Result<Depth, String> {
-        let too_large = || "the image is too large for a depth at every one of its pixels".to_string();
-        let n = (w as usize).checked_mul(h as usize).ok_or_else(too_large)?;
-        let mut z: Vec<f64> = Vec::new();
-        let mut owner: Vec<u32> = Vec::new();
-        z.try_reserve_exact(n).map_err(|_| too_large())?;
-        owner.try_reserve_exact(n).map_err(|_| too_large())?;
-        z.resize(n, f64::INFINITY);
-        owner.resize(n, NO_TRIANGLE);
-        Ok(Depth { w: w as usize, h: h as usize, z, owner, planes: Vec::new() })
+    /// The grid of a `w` by `h` image. Its cells are made when the first
+    /// opaque mesh is drawn; until then nothing is hidden.
+    fn new(w: u32, h: u32) -> Depth {
+        let (iw, ih) = (w as f64, h as f64);
+        let k = (DEPTH_CELLS as f64 / (iw * ih)).sqrt().min(1.0);
+        let gw = ((iw * k) as usize).clamp(1, w as usize);
+        let gh = (DEPTH_CELLS / gw).clamp(1, h as usize);
+        Depth { w: gw, h: gh, sx: gw as f64 / iw, sy: gh as f64 / ih, z: Vec::new(), owner: Vec::new(), planes: Vec::new() }
     }
 
-    fn fill(&mut self, a: Screen, b: Screen, c: Screen) {
+    fn cells(&mut self) -> Result<(), String> {
+        if !self.z.is_empty() {
+            return Ok(());
+        }
+        let too_large = || "no memory for the depths of the opaque meshes".to_string();
+        let n = self.w * self.h;
+        self.z.try_reserve_exact(n).map_err(|_| too_large())?;
+        self.owner.try_reserve_exact(n).map_err(|_| too_large())?;
+        self.z.resize(n, f64::INFINITY);
+        self.owner.resize(n, NO_TRIANGLE);
+        Ok(())
+    }
+
+    fn fill(&mut self, a: Screen, b: Screen, c: Screen) -> Result<(), String> {
+        self.cells()?;
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
         if area.abs() < 1e-12 {
-            return;
+            return Ok(());
         }
-        // z = gx x + gy y + z0 through the three corners.
+        // z = gx x + gy y + z0 through the three corners, in pixels.
         let gx = ((b.z - a.z) * (c.y - a.y) - (c.z - a.z) * (b.y - a.y)) / area;
         let gy = ((c.z - a.z) * (b.x - a.x) - (b.z - a.z) * (c.x - a.x)) / area;
         let plane = self.planes.len() as u32;
         self.planes.push([gx, gy, a.z - gx * a.x - gy * a.y]);
+        // The corners in cells, where the triangle is read at cell centres.
+        let cell = |s: Screen| Screen { x: s.x * self.sx, y: s.y * self.sy, ..s };
+        let (a, b, c) = (cell(a), cell(b), cell(c));
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if area == 0.0 {
+            return Ok(());
+        }
         let x0 = (a.x.min(b.x).min(c.x) - 0.5).ceil().max(0.0) as usize;
         let y0 = (a.y.min(b.y).min(c.y) - 0.5).ceil().max(0.0) as usize;
         let x1 = (a.x.max(b.x).max(c.x) - 0.5).floor().min(self.w as f64 - 1.0);
         let y1 = (a.y.max(b.y).max(c.y) - 0.5).floor().min(self.h as f64 - 1.0);
         if x1 < 0.0 || y1 < 0.0 {
-            return;
+            return Ok(());
         }
         for py in y0..=(y1 as usize) {
             let sy = py as f64 + 0.5;
@@ -262,15 +407,19 @@ impl Depth {
                 }
             }
         }
+        Ok(())
     }
 
     /// Whether a point passes the depth test. The surface's depth at the
     /// point is read from the planes of the triangles nearest at the four
-    /// pixel centres around it, the farthest of them, give or take
+    /// cell centres around it, the farthest of them, give or take
     /// DEPTH_SLACK. Where no opaque mesh was drawn, nothing hides the point.
     fn passes(&self, s: Screen) -> bool {
-        let x0 = (s.x - 0.5).floor() as i64;
-        let y0 = (s.y - 0.5).floor() as i64;
+        if self.z.is_empty() {
+            return true;
+        }
+        let x0 = (s.x * self.sx - 0.5).floor() as i64;
+        let y0 = (s.y * self.sy - 0.5).floor() as i64;
         let mut far = f64::NEG_INFINITY;
         for py in y0..=(y0 + 1) {
             for px in x0..=(x0 + 1) {
@@ -314,6 +463,25 @@ impl Style {
             ramped: f[7] > 0.5,
             fade: f[8],
         })
+    }
+}
+
+impl Style {
+    /// A line as a stroke: its width in pixels and how much of its colour's
+    /// opacity it keeps. fs_line covers a pixel by half the line's width and
+    /// half a pixel, less the pixel's distance from the line, and at most
+    /// wholly. A line of a pixel or more is covered wholly along its middle
+    /// and by half at half its width either side: a stroke of its width. A
+    /// thinner one is covered by 0.5 width + 0.5 at most, on the line, and
+    /// by nothing that many pixels either side: a stroke 0.5 width + 0.5
+    /// wide at that opacity, which lays down as much colour.
+    fn stroke(&self) -> (f64, f64) {
+        if self.width >= 1.0 {
+            (self.width, 1.0)
+        } else {
+            let cover = 0.5 * self.width + 0.5;
+            (cover, cover)
+        }
     }
 }
 
@@ -455,6 +623,42 @@ struct Fill {
     tris: Vec<[usize; 3]>,
 }
 
+/// The points a layer's triangles meet at. Points at one place share an id,
+/// so that the meshes of neighbouring faces, and the pieces of triangles cut
+/// along one edge, join.
+struct Weld {
+    ids: HashMap<[i64; 3], usize>,
+    at: Vec<(f64, f64)>,
+}
+
+impl Weld {
+    fn new() -> Weld {
+        Weld { ids: HashMap::new(), at: Vec::new() }
+    }
+
+    /// A point on the image and its id.
+    fn see(&mut self, cam: &Camera, p: &Point) -> (Screen, usize) {
+        let s = cam.screen(p.clip);
+        let key = p.world.map(|v| (v * 1e6).round() as i64);
+        let at = &mut self.at;
+        let id = *self.ids.entry(key).or_insert_with(|| {
+            at.push((s.x, s.y));
+            at.len() - 1
+        });
+        (s, id)
+    }
+}
+
+/// A triangle kept of a mesh: the corners of the triangle of the mesh it is
+/// a piece of, its own corners on the image and their ids, and the first
+/// vertex of the mesh's triangle, which carries its item.
+struct Piece {
+    world: [V3; 3],
+    screen: [Screen; 3],
+    ids: [usize; 3],
+    first: usize,
+}
+
 /// The outline of a union of triangles: their edges with every edge that
 /// meets its reverse removed, chained into rings. The triangles are turned
 /// one way on screen first, so that the winding number of the rings is, at
@@ -492,11 +696,7 @@ fn outline(tris: &[[usize; 3]], at: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
         while next.get(&s).map(|v| !v.is_empty()).unwrap_or(false) {
             let mut ring = vec![at[s]];
             let mut u = s;
-            loop {
-                let v = match next.get_mut(&u).and_then(|v| v.pop()) {
-                    Some(v) => v,
-                    None => break,
-                };
+            while let Some(v) = next.get_mut(&u).and_then(|v| v.pop()) {
                 if v == s {
                     break;
                 }
@@ -523,52 +723,63 @@ fn mesh_paths(out: &mut String, cam: &Camera, depth: &mut Depth, layer: &HgLayer
     let ramp = f32s(layer.ramp.bytes());
     let n_ramp = ramp.len() / 4;
 
-    // Every vertex placed once; vertices at one place share an id, so that
-    // the meshes of neighbouring faces join.
+    // Every vertex placed once, and seen once where it is kept whole.
     let n_vertex = pos.len() / 7;
-    let mut placed: Vec<Option<(V3, Option<Screen>)>> = vec![None; n_vertex];
-    let mut ids: Vec<usize> = vec![usize::MAX; n_vertex];
-    let mut at: Vec<(f64, f64)> = Vec::new();
-    let mut weld: HashMap<[i64; 3], usize> = HashMap::new();
-    let mut place = |k: usize| -> Result<(V3, Option<Screen>, usize), String> {
+    let mut placed: Vec<Option<Point>> = vec![None; n_vertex];
+    let mut place = |k: usize| -> Result<Point, String> {
         if k >= n_vertex {
             return Err("a layer's index points past its vertices".to_string());
         }
         if placed[k].is_none() {
             let (solid, sphere, face) = vertex(&pos, k)?;
-            let p = mul(cam.place(solid, sphere, face), 1.0 + style.lift);
-            let s = cam.project(p);
-            let key = [(p[0] * 1e6).round() as i64, (p[1] * 1e6).round() as i64, (p[2] * 1e6).round() as i64];
-            ids[k] = *weld.entry(key).or_insert_with(|| {
-                at.push(s.map(|s| (s.x, s.y)).unwrap_or((0.0, 0.0)));
-                at.len() - 1
-            });
-            placed[k] = Some((p, s));
+            placed[k] = Some(cam.point(mul(cam.place(solid, sphere, face), 1.0 + style.lift)));
         }
-        let (p, s) = placed[k].unwrap();
-        Ok((p, s, ids[k]))
+        Ok(placed[k].unwrap())
     };
+    let mut seen: Vec<Option<(Screen, usize)>> = vec![None; n_vertex];
+    let mut weld = Weld::new();
 
-    let mut tris: Vec<([V3; 3], [Screen; 3], [usize; 3], usize)> = Vec::with_capacity(count / 3);
-    for t in index[..count].chunks_exact(3) {
-        let (pa, sa, ia) = place(t[0] as usize)?;
-        let (pb, sb, ib) = place(t[1] as usize)?;
-        let (pc, sc, ic) = place(t[2] as usize)?;
-        if let (Some(sa), Some(sb), Some(sc)) = (sa, sb, sc) {
-            tris.push(([pa, pb, pc], [sa, sb, sc], [ia, ib, ic], t[0] as usize));
+    // The triangles cut to what the graphics card keeps of them, the piece
+    // left of each as a fan of triangles.
+    let planes = cam.kept(0.0);
+    let mut pieces: Vec<Piece> = Vec::with_capacity(count / 3);
+    for t in index[..count].as_chunks::<3>().0 {
+        let k = t.map(|k| k as usize);
+        let corners = [place(k[0])?, place(k[1])?, place(k[2])?];
+        if !corners.iter().all(Point::finite) {
+            continue;
+        }
+        let kept: Vec<(Screen, usize)> = if corners.iter().all(|c| c.inside(&planes)) {
+            (0..3).map(|i| *seen[k[i]].get_or_insert_with(|| weld.see(cam, &corners[i]))).collect()
+        } else {
+            let cut = clip_polygon(corners.to_vec(), &planes);
+            if cut.len() < 3 || cut.iter().any(|p| p.clip[3] <= 0.0) {
+                continue;
+            }
+            cut.iter().map(|p| weld.see(cam, p)).collect()
+        };
+        let world = corners.map(|c| c.world);
+        for i in 1..kept.len() - 1 {
+            pieces.push(Piece {
+                world,
+                screen: [kept[0].0, kept[i].0, kept[i + 1].0],
+                ids: [kept[0].1, kept[i].1, kept[i + 1].1],
+                first: k[0],
+            });
         }
     }
-    drop(place);
+    let at = weld.at;
     if layer.kind == 0 {
-        for (_, s, _, _) in &tris {
-            depth.fill(s[0], s[1], s[2]);
+        for piece in &pieces {
+            let s = &piece.screen;
+            depth.fill(s[0], s[1], s[2])?;
         }
     }
 
     let round = cam.roundness();
     let mut fills: Vec<Fill> = Vec::new();
     let mut slot: HashMap<[u8; 4], usize> = HashMap::new();
-    for (p, s, ids, first) in &tris {
+    for Piece { world: p, screen: s, ids, first } in &pieces {
         let centre = Screen {
             x: (s[0].x + s[1].x + s[2].x) / 3.0,
             y: (s[0].y + s[1].y + s[2].y) / 3.0,
@@ -639,17 +850,17 @@ fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The visible part of the piece of line from `a` to `b`, as fractions of
-/// it: the depth test is read along the line on screen, and a change of
-/// side is found by halving.
-fn visible_span(depth: &Depth, a: Screen, b: Screen) -> Option<(f64, f64)> {
+/// The visible parts of the piece of line from `a` to `b`, as fractions of
+/// it in order: the depth test is read along the line on screen, and a
+/// change of side is found by halving.
+fn visible_spans(depth: &Depth, a: Screen, b: Screen) -> Vec<(f64, f64)> {
     let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
     let steps = (len / 2.0).ceil().max(1.0) as usize;
     let seen: Vec<bool> = (0..=steps).map(|k| depth.passes(Screen::lerp(a, b, k as f64 / steps as f64))).collect();
-    let first = seen.iter().position(|&v| v)?;
-    let last = seen.iter().rposition(|&v| v)?;
-    let edge = |lo: usize, hi: usize, inside_at_lo: bool| {
-        let (mut l, mut h) = (lo as f64 / steps as f64, hi as f64 / steps as f64);
+    // The change of side between two samples, the first of them on the
+    // side `inside_at_lo`: the end of the visible part there.
+    let edge = |lo: usize, inside_at_lo: bool| {
+        let (mut l, mut h) = (lo as f64 / steps as f64, (lo + 1) as f64 / steps as f64);
         for _ in 0..12 {
             let m = 0.5 * (l + h);
             if depth.passes(Screen::lerp(a, b, m)) == inside_at_lo {
@@ -660,9 +871,29 @@ fn visible_span(depth: &Depth, a: Screen, b: Screen) -> Option<(f64, f64)> {
         }
         if inside_at_lo { l } else { h }
     };
-    let t0 = if first == 0 { 0.0 } else { edge(first - 1, first, false) };
-    let t1 = if last == steps { 1.0 } else { edge(last, last + 1, true) };
-    Some((t0, t1))
+    let mut spans = Vec::new();
+    let mut k = 0;
+    while k <= steps {
+        if !seen[k] {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < steps && seen[k + 1] {
+            k += 1;
+        }
+        let t0 = if first == 0 { 0.0 } else { edge(first - 1, false) };
+        let t1 = if k == steps { 1.0 } else { edge(k, true) };
+        spans.push((t0, t1));
+        k += 1;
+    }
+    spans
+}
+
+/// The polylines of a layer drawn at one opacity.
+struct Strokes {
+    opacity: u8,
+    lines: Vec<Vec<(f64, f64)>>,
 }
 
 fn line_paths(out: &mut String, cam: &Camera, depth: &Depth, layer: &HgLayer, style: &Style) -> Result<(), String> {
@@ -672,65 +903,70 @@ fn line_paths(out: &mut String, cam: &Camera, depth: &Depth, layer: &HgLayer, st
     if count > segment.len() {
         return Err("a layer draws more segments than it holds".to_string());
     }
-    if style.width <= 0.0 || style.color[3] <= 0.0 {
+    let (stroke, ink) = style.stroke();
+    if stroke <= 0.0 || style.color[3] <= 0.0 {
         return Ok(());
     }
-    let point = |k: usize| -> Result<(V3, Option<Screen>), String> {
+    let point = |k: usize| -> Result<Point, String> {
         let (solid, sphere, face) = vertex(&pts, k)?;
-        let p = mul(cam.place(solid, sphere, face), 1.0 + style.lift);
-        Ok((p, cam.project(p)))
+        Ok(cam.point(mul(cam.place(solid, sphere, face), 1.0 + style.lift)))
     };
+    // The image widened by what a stroke and its cap reach past its line.
+    let planes = cam.kept(stroke + 1.0);
 
     // Polylines per opacity, a segment continuing the last one where it
     // starts at the point that one ended on.
-    let mut groups: Vec<(u8, Vec<Vec<(f64, f64)>>)> = Vec::new();
+    let mut groups: Vec<Strokes> = Vec::new();
     let mut last: Option<(usize, u8)> = None;
     for &start in &segment[..count] {
         let start = start as usize;
-        let (pa, sa) = point(start)?;
-        let (pb, sb) = point(start + 1)?;
-        let (sa, sb) = match (sa, sb) {
-            (Some(a), Some(b)) => (a, b),
-            _ => {
-                last = None;
-                continue;
-            }
+        let (a, b) = (point(start)?, point(start + 1)?);
+        // vs_line draws nothing of a segment with an end behind the camera.
+        let ahead = |p: &Point| p.finite() && p.clip[3] > 0.0;
+        let cut = if ahead(&a) && ahead(&b) { clip_segment(&a, &b, &planes) } else { None };
+        let Some((c0, c1)) = cut else {
+            last = None;
+            continue;
         };
-        let mut alpha = style.color[3];
-        let world = length(sub(pb, pa));
+        let mut alpha = style.color[3] * ink;
+        let world = length(sub(b.world, a.world));
         if style.fade > 0.0 && world > 0.0 {
+            let (sa, sb) = (cam.screen(a.clip), cam.screen(b.clip));
             let len = ((sb.x - sa.x).powi(2) + (sb.y - sa.y).powi(2)).sqrt();
             alpha *= smoothstep(3.0, 10.0, len / world * style.fade);
         }
         // Opacity in steps of 1/16, so that lines fading alike share a path.
         let a8 = ((alpha.clamp(0.0, 1.0) * 16.0).round() * 255.0 / 16.0).round() as u8;
-        let (t0, t1) = match visible_span(depth, sa, sb) {
-            Some(span) if a8 > 0 => span,
-            _ => {
-                last = None;
-                continue;
-            }
-        };
-        let p0 = Screen::lerp(sa, sb, t0);
-        let p1 = Screen::lerp(sa, sb, t1);
-        let g = match groups.iter().position(|(o, _)| *o == a8) {
+        let sa = cam.screen(Point::lerp(a, b, c0).clip);
+        let sb = cam.screen(Point::lerp(a, b, c1).clip);
+        if a8 == 0 {
+            last = None;
+            continue;
+        }
+        let g = match groups.iter().position(|g| g.opacity == a8) {
             Some(g) => g,
             None => {
-                groups.push((a8, Vec::new()));
+                groups.push(Strokes { opacity: a8, lines: Vec::new() });
                 groups.len() - 1
             }
         };
-        let joins = t0 == 0.0 && last == Some((start, a8));
-        if joins {
-            groups[g].1.last_mut().unwrap().push((p1.x, p1.y));
-        } else {
-            groups[g].1.push(vec![(p0.x, p0.y), (p1.x, p1.y)]);
+        let from = last.take();
+        for (t0, t1) in visible_spans(depth, sa, sb) {
+            let p0 = Screen::lerp(sa, sb, t0);
+            let p1 = Screen::lerp(sa, sb, t1);
+            if c0 == 0.0 && t0 == 0.0 && from == Some((start, a8)) {
+                groups[g].lines.last_mut().unwrap().push((p1.x, p1.y));
+            } else {
+                groups[g].lines.push(vec![(p0.x, p0.y), (p1.x, p1.y)]);
+            }
+            if c1 == 1.0 && t1 == 1.0 {
+                last = Some((start + 1, a8));
+            }
         }
-        last = if t1 == 1.0 { Some((start + 1, a8)) } else { None };
     }
 
     let c = rgba8(style.color);
-    for (a8, lines) in groups {
+    for Strokes { opacity: a8, lines } in groups {
         let mut d = String::new();
         for line in lines {
             let line = thin(&line, false, THIN_PX);
@@ -744,7 +980,7 @@ fn line_paths(out: &mut String, cam: &Camera, depth: &Depth, layer: &HgLayer, st
             "<path d=\"{}\" fill=\"none\" {} stroke-width=\"{}\" stroke-linecap=\"square\" stroke-linejoin=\"round\"/>",
             d,
             paint([c[0], c[1], c[2], a8], "stroke"),
-            num(style.width, 3)
+            num(stroke, 3)
         );
     }
     Ok(())
@@ -757,7 +993,7 @@ pub fn render_svg(scene: &HgScene, layers: &[HgLayer]) -> Result<Vec<u8>, String
         return Err("the image needs a positive width and height".to_string());
     }
     let cam = Camera::read(scene.camera.bytes())?;
-    let mut depth = Depth::new(w, h)?;
+    let mut depth = Depth::new(w, h);
     let mut out = String::new();
     let _ = writeln!(
         out,

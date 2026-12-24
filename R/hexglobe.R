@@ -55,7 +55,16 @@ render_scene <- function(scene) {
 #' pixel (layer kind 2), are given as a mesh coloured by value (kind 1) and
 #' their borders as polylines (kind 3). The shader is not read and may be
 #' left out. Lines are as wide as on the graphics card, and fade out where
-#' the cells they bound shrink below a few pixels in the same way.
+#' the cells they bound shrink below a few pixels in the same way; a line
+#' under a pixel wide is drawn as the shader covers it, wider and fainter
+#' (half its width and half a pixel wide, at that opacity).
+#'
+#' Meshes and lines are cut to the image and to the depths the camera keeps,
+#' as the graphics card cuts them, so that a view from close by draws what
+#' is ahead of its near plane and no path runs far off the image. What the
+#' opaque meshes hide is found at the image's pixels, and for an image of
+#' more than 4096 by 4096 pixels on a grid of that many cells over it, so
+#' that a drawing can be written at any size.
 #'
 #' @inheritParams render_scene
 #'

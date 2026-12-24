@@ -143,7 +143,7 @@ test_that("an SVG drawing joins a layer's triangles and hides what lies behind",
   red <- regmatches(svg, regexpr("<path d=\"[^\"]*\"[^>]*stroke=\"#ff0000\"", svg))
   expect_length(red, 1L)
   red_x <- as.numeric(unlist(regmatches(red, gregexpr("(?<=[ML])[-0-9.]+", red, perl = TRUE))))
-  expect_false(any(red_x > 25.5 & red_x < 74.5))
+  expect_equal(sort(red_x), c(5, 25, 75, 95), tolerance = 0.5 / 25)
   green <- regmatches(svg, regexpr("d=\"[^\"]*\"(?=[^>]*#00ff00)", svg, perl = TRUE))
   expect_equal(green, "d=\"M5 50L95 50\"")
 })
@@ -204,7 +204,177 @@ test_that("a scene that cannot be read or held is refused, not the session ended
   expect_error(render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
                                layers = list(list(3L)))),
                "kind must be a single number")
-  expect_error(render_svg(list(camera = camera_xy(100), width = 4e9, height = 4e9,
+  # An image with nothing opaque in it holds no depths, whatever its size.
+  expect_match(render_svg(list(camera = camera_xy(100), width = 4e9, height = 4e9,
                                layers = list())),
-               "too large")
+               "^<svg [^>]*width=\"4000000000\" height=\"4000000000\"")
+})
+
+test_that("an SVG drawing larger than its depth grid hides what lies behind", {
+  side <- 1e5
+  ocean <- list(kind = 0L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
+                pos = at_z(square, 0), item = writeBin(integer(4), raw(), size = 4L),
+                index = writeBin(c(0L, 1L, 2L, 0L, 2L, 3L), raw(), size = 4L))
+  behind <- list(kind = 3L, count = 1L, uniform = layer_uniform(c(1, 0, 0, 1), width = 2),
+                 points = at_z(rbind(c(-0.9, 0), c(0.9, 0)), -0.5),
+                 segment = writeBin(0L, raw(), size = 4L))
+  svg <- render_svg(list(camera = camera_xy(side), width = side, height = side,
+                         layers = list(ocean, behind)))
+  expect_match(svg, "d=\"M25000 75000L25000 25000L75000 25000L75000 75000Z\"", fixed = TRUE)
+  red <- regmatches(svg, regexpr("<path d=\"[^\"]*\"[^>]*stroke=\"#ff0000\"", svg))
+  red_x <- as.numeric(unlist(regmatches(red, gregexpr("(?<=[ML])[-0-9.]+", red, perl = TRUE))))
+  # The line is cut where the square begins, to within a few cells of the
+  # grid, each of them 24 pixels wide.
+  expect_equal(sort(red_x), c(5000, 25000, 75000, 95000), tolerance = 100 / 25000)
+})
+
+# A pinhole camera at z = 3 looking down -z, the plane z = 0 seen from -3 to
+# 3 across the image, the depths kept from `near` to `far` ahead of it.
+camera_eye <- function(side, near = 0.5, far = 10) {
+  f32(c(1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 3, 1,
+        0, 0, 1, 1,  side, side, near, far,  0, 0, 1, 1,  rep(0, 4), rep(0, 80)))
+}
+
+at_xyz <- function(xyz) {
+  f32(as.vector(rbind(xyz[, 1], xyz[, 2], xyz[, 3], xyz[, 1], xyz[, 2], xyz[, 3], 0)))
+}
+
+# The corners of an SVG path, one row each.
+corners <- function(path) {
+  matrix(as.numeric(unlist(regmatches(path, gregexpr("-?[0-9.]+", path)))), ncol = 2, byrow = TRUE)
+}
+
+# Whether the point (x, y) lies inside the polygon of these corners.
+inside <- function(poly, x, y) {
+  a <- poly
+  b <- poly[c(2:nrow(poly), 1), , drop = FALSE]
+  crosses <- (a[, 2] > y) != (b[, 2] > y) &
+    x < a[, 1] + (y - a[, 2]) / (b[, 2] - a[, 2]) * (b[, 1] - a[, 1])
+  sum(crosses) %% 2 == 1
+}
+
+# hexify's shader, which the SVG drawing follows.
+globe_shader <- function() {
+  skip_without_adapter()
+  file <- system.file("wgsl", "globe.wgsl", package = "hexify")
+  skip_if(!nzchar(file), "no hexify shader")
+  paste(readLines(file, warn = FALSE), collapse = "\n")
+}
+
+# A floor under the camera that runs on behind it: two corners three radii
+# ahead, the third behind the eye.
+floor_scene <- function(kind = 1L) {
+  floor <- rbind(c(-0.5, -0.5, 0), c(0.5, -0.5, 0), c(0, -0.5, 4))
+  list(camera = camera_eye(100), width = 100L, height = 100L,
+       layers = list(list(kind = kind, count = 3L, uniform = layer_uniform(c(0, 0, 1, 1)),
+                          pos = at_xyz(floor), item = writeBin(integer(3), raw(), size = 4L),
+                          index = writeBin(0:2, raw(), size = 4L),
+                          values = f32(0), ramp = f32(numeric(4)))))
+}
+
+# Pixels in and out of the floor as the camera sees it: it narrows from the
+# near plane, at the bottom of the image, to its far edge at row 58.
+floor_px <- rbind(c(50, 95), c(33, 99), c(67, 99), c(50, 80), c(38, 80), c(62, 80), c(50, 60),
+                  c(20, 80), c(80, 80), c(34, 80), c(66, 80), c(50, 56), c(28, 99), c(72, 99))
+floor_in <- rep(c(TRUE, FALSE), each = 7)
+
+test_that("an SVG drawing cuts a triangle at the near plane", {
+  for (kind in 0:1) {
+    svg <- render_svg(floor_scene(kind))
+    fill <- regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=Z\" fill=\"#0000ff\")", svg, perl = TRUE))
+    expect_length(fill, 1L)
+    poly <- corners(fill)
+    expect_equal(poly[order(poly[, 2], poly[, 1]), ],
+                 rbind(c(125 / 3, 175 / 3), c(175 / 3, 175 / 3), c(31.25, 100), c(68.75, 100)),
+                 tolerance = 0.06 / 30)
+    drawn <- mapply(function(x, y) inside(poly, x - 0.5, y - 0.5), floor_px[, 1], floor_px[, 2])
+    expect_equal(drawn, floor_in)
+  }
+})
+
+test_that("the graphics card cuts the same triangle at the near plane", {
+  scene <- c(list(shader = globe_shader()), floor_scene())
+  img <- render_scene(scene)
+  alpha <- array(as.integer(img$rgba), c(4, 100, 100))[4, , ]
+  expect_equal(alpha[floor_px] == 255L, floor_in)
+})
+
+test_that("an SVG drawing keeps its lines on the image and ahead of the camera", {
+  line <- function(from, to, color) {
+    list(kind = 3L, count = 1L, uniform = layer_uniform(color, width = 2),
+         points = at_xyz(rbind(from, to)), segment = writeBin(0L, raw(), size = 4L))
+  }
+  stroke <- function(svg, color) {
+    regmatches(svg, regexpr(sprintf("(?<=d=\")[^\"]*(?=\"[^>]*stroke=\"%s\")", color), svg, perl = TRUE))
+  }
+  # A line that ends just ahead of the eye is cut at the near plane, half a
+  # radius ahead of it; one that ends behind the eye is not drawn, as the
+  # shader's line stage leaves it out.
+  scene <- list(camera = camera_eye(100), width = 100L, height = 100L,
+                layers = list(line(c(-0.5, 0, 0), c(0.5, 0, 2.99999), c(1, 0, 0, 1)),
+                              line(c(-0.5, 0.2, 0), c(0.5, 0.2, 3.5), c(0, 1, 0, 1))))
+  svg <- render_svg(scene)
+  expect_equal(corners(stroke(svg, "#ff0000")), rbind(c(125 / 3, 50), c(250 / 3, 50)),
+               tolerance = 0.06 / 50)
+  expect_length(stroke(svg, "#00ff00"), 0L)
+  # A line and a mesh that run off the image end at its sides, the line a
+  # stroke's reach outside them.
+  wide <- 2 * square
+  scene <- list(camera = camera_xy(100), width = 100L, height = 100L,
+                layers = list(list(kind = 1L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
+                                   pos = at_z(wide, 0), item = writeBin(integer(4), raw(), size = 4L),
+                                   index = writeBin(c(0L, 1L, 2L, 0L, 2L, 3L), raw(), size = 4L)),
+                              line(c(-3, 0, 0), c(3, 0, 0), c(1, 0, 0, 1))))
+  svg <- render_svg(scene)
+  expect_equal(stroke(svg, "#ff0000"), "M-3 50L103 50")
+  fill <- corners(regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=Z\" fill=\"#0000ff\")", svg, perl = TRUE)))
+  expect_equal(fill[order(fill[, 1], fill[, 2]), ], rbind(c(0, 0), c(0, 100), c(100, 0), c(100, 100)))
+})
+
+# A line across the image, rising a tenth of its length, `width` pixels wide.
+slanted <- function(width) {
+  list(kind = 3L, count = 1L, uniform = layer_uniform(c(1, 0, 0, 1), width = width),
+       points = at_z(rbind(c(-0.9, -0.09), c(0.9, 0.09)), 0),
+       segment = writeBin(0L, raw(), size = 4L))
+}
+
+# The colour a stroke lays down across itself: its width times its opacity.
+svg_ink <- function(width) {
+  svg <- render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
+                         layers = list(slanted(width))))
+  path <- regmatches(svg, regexpr("<path [^>]*>", svg))
+  if (!length(path)) return(0)
+  opacity <- regmatches(path, regexpr("(?<=stroke-opacity=\")[0-9.]+", path, perl = TRUE))
+  as.numeric(regmatches(path, regexpr("(?<=stroke-width=\")[0-9.]+", path, perl = TRUE))) *
+    if (length(opacity)) as.numeric(opacity) else 1
+}
+
+test_that("an SVG drawing strokes a line under a pixel wide as the shader covers it", {
+  stroke <- function(width) {
+    svg <- render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
+                           layers = list(slanted(width))))
+    regmatches(svg, regexpr("stroke=.*(?=/>)", svg, perl = TRUE))
+  }
+  expect_match(stroke(2), "stroke=\"#ff0000\" stroke-width=\"2\"", fixed = TRUE)
+  expect_match(stroke(1), "stroke=\"#ff0000\" stroke-width=\"1\"", fixed = TRUE)
+  # A line of no width still covers half a pixel by half.
+  expect_match(stroke(0), "stroke=\"#ff0000\" stroke-opacity=\"0.502\" stroke-width=\"0.5\"", fixed = TRUE)
+  expect_match(stroke(0.4), "stroke-width=\"0.7\"", fixed = TRUE)
+  expect_length(stroke(-1), 0L)
+  expect_lt(max(abs(sapply(c(0, 0.4, 0.8, 1, 2), svg_ink) - c(0.25, 0.49, 0.81, 1, 2))), 0.03)
+})
+
+test_that("the graphics card lays down as much of a line as its SVG stroke", {
+  shader <- globe_shader()
+  gpu_ink <- function(width) {
+    img <- render_scene(list(shader = shader, camera = camera_xy(100), width = 100L, height = 100L,
+                             layers = list(slanted(width))))
+    alpha <- array(as.integer(img$rgba), c(4, 100, 100))[4, , ]
+    # Alpha summed down the columns clear of the line's ends, read across
+    # the line instead of down the image.
+    mean(rowSums(alpha[21:80, ])) / 255 * cos(atan(0.1))
+  }
+  for (width in c(0, 0.4, 0.8, 1, 2)) {
+    expect_lt(abs(gpu_ink(width) - svg_ink(width)), 0.05)
+  }
 })
