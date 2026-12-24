@@ -59,6 +59,7 @@ extern void hexglobe_free(HgResult *res);
 // The element `name` of list `x`, or R_NilValue.
 static SEXP get(SEXP x, const char *name) {
   SEXP names = Rf_getAttrib(x, R_NamesSymbol);
+  if (TYPEOF(names) != STRSXP) return R_NilValue;
   for (R_xlen_t i = 0; i < Rf_xlength(x); i++) {
     if (strcmp(CHAR(STRING_ELT(names, i)), name) == 0) return VECTOR_ELT(x, i);
   }
