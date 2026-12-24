@@ -117,6 +117,11 @@ layer_uniform <- function(color, width = 0, ramped = FALSE) {
 
 square <- cbind(c(-0.5, 0.5, 0.5, -0.5), c(-0.5, -0.5, 0.5, 0.5))
 
+# The corners of an SVG path, one row each.
+corners <- function(path) {
+  matrix(as.numeric(unlist(regmatches(path, gregexpr("-?[0-9.]+", path)))), ncol = 2, byrow = TRUE)
+}
+
 test_that("an SVG drawing joins a layer's triangles and hides what lies behind", {
   ocean <- list(kind = 0L, count = 6L, uniform = layer_uniform(c(0, 0, 1, 1)),
                 pos = at_z(square, 0), item = writeBin(integer(4), raw(), size = 4L),
@@ -228,6 +233,24 @@ test_that("an SVG drawing larger than its depth grid hides what lies behind", {
   expect_equal(sort(red_x), c(5000, 25000, 75000, 95000), tolerance = 100 / 25000)
 })
 
+test_that("an SVG drawing thins only points beside the run that replaces them", {
+  drawn <- function(px) {
+    xy <- cbind(px[, 1] / 50 - 1, 1 - px[, 2] / 50)
+    svg <- render_svg(list(camera = camera_xy(100), width = 100L, height = 100L,
+                           layers = list(list(kind = 3L, count = nrow(px) - 1L,
+                                              uniform = layer_uniform(c(1, 0, 0, 1), width = 1),
+                                              points = at_z(xy, 0),
+                                              segment = writeBin(seq_len(nrow(px) - 1L) - 1L, raw(), size = 4L)))))
+    corners(regmatches(svg, regexpr("(?<=d=\")[^\"]*(?=\" fill=\"none\")", svg, perl = TRUE)))
+  }
+  # 0.09 pixels off the run and 0.09 past its end, 0.127 from its last point.
+  expect_equal(drawn(rbind(c(10, 50), c(60.09, 50.09), c(60, 50))),
+               rbind(c(10, 50), c(60.1, 50.1), c(60, 50)))
+  # As far off the run, but beside it.
+  expect_equal(drawn(rbind(c(10, 50), c(59, 50.09), c(60, 50))),
+               rbind(c(10, 50), c(60, 50)))
+})
+
 # A pinhole camera at z = 3 looking down -z, the plane z = 0 seen from -3 to
 # 3 across the image, the depths kept from `near` to `far` ahead of it.
 camera_eye <- function(side, near = 0.5, far = 10) {
@@ -237,11 +260,6 @@ camera_eye <- function(side, near = 0.5, far = 10) {
 
 at_xyz <- function(xyz) {
   f32(as.vector(rbind(xyz[, 1], xyz[, 2], xyz[, 3], xyz[, 1], xyz[, 2], xyz[, 3], 0)))
-}
-
-# The corners of an SVG path, one row each.
-corners <- function(path) {
-  matrix(as.numeric(unlist(regmatches(path, gregexpr("-?[0-9.]+", path)))), ncol = 2, byrow = TRUE)
 }
 
 # Whether the point (x, y) lies inside the polygon of these corners.

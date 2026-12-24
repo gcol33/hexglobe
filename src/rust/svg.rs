@@ -559,14 +559,15 @@ impl Dropped {
     }
 
     /// Whether every dropped point lies within `tol` of the straight run
-    /// from `a` to `b`.
+    /// from `a` to `b`: one no farther from `a` than `b` is, in a direction
+    /// within the tolerance, lies beside the run and not past its end.
     fn along(&self, a: (f64, f64), b: (f64, f64), tol: f64) -> bool {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let d = (dx * dx + dy * dy).sqrt();
         if d <= tol {
             return self.reach <= tol;
         }
-        if self.reach > d + tol {
+        if self.reach > d {
             return false;
         }
         match self.base {
