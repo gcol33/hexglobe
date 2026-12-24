@@ -114,7 +114,7 @@ impl HgScene {
         if b.len() != 16 {
             return wgpu::Color::TRANSPARENT;
         }
-        let f: Vec<f64> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect();
+        let f = svg::f32s(b);
         let a = f[3].clamp(0.0, 1.0);
         wgpu::Color { r: f[0] * a, g: f[1] * a, b: f[2] * a, a }
     }
@@ -170,28 +170,42 @@ fn guarded<F: FnOnce() -> Result<(Vec<u8>, u32, u32), String>>(out: *mut HgResul
 }
 
 /// The globe as straight-alpha RGBA, rows from the top.
+///
+/// # Safety
+///
+/// `scene` points to a scene whose buffers, layers and textures are readable
+/// for the call, and `out` to a result to write.
 #[no_mangle]
-pub extern "C" fn hexglobe_render(scene: *const HgScene, out: *mut HgResult) -> i32 {
+pub unsafe extern "C" fn hexglobe_render(scene: *const HgScene, out: *mut HgResult) -> i32 {
     guarded(out, || {
-        let scene = unsafe { &*scene };
+        let scene = &*scene;
         let rgba = render(scene, scene.layers())?;
         Ok((rgba, scene.width, scene.height))
     })
 }
 
 /// The globe as the text of an SVG file, drawn on the CPU.
+///
+/// # Safety
+///
+/// `scene` points to a scene whose buffers, layers and textures are readable
+/// for the call, and `out` to a result to write.
 #[no_mangle]
-pub extern "C" fn hexglobe_render_svg(scene: *const HgScene, out: *mut HgResult) -> i32 {
+pub unsafe extern "C" fn hexglobe_render_svg(scene: *const HgScene, out: *mut HgResult) -> i32 {
     guarded(out, || {
-        let scene = unsafe { &*scene };
+        let scene = &*scene;
         let text = svg::render_svg(scene, scene.layers())?;
         Ok((text, scene.width, scene.height))
     })
 }
 
 /// The name and backend of the graphics adapter the renderer draws on.
+///
+/// # Safety
+///
+/// `out` points to a result to write.
 #[no_mangle]
-pub extern "C" fn hexglobe_adapter(out: *mut HgResult) -> i32 {
+pub unsafe extern "C" fn hexglobe_adapter(out: *mut HgResult) -> i32 {
     guarded(out, || {
         let mut gpu = GPU.lock().map_err(|_| "the renderer's lock is poisoned".to_string())?;
         let gpu = gpu_get(&mut gpu)?;
@@ -202,8 +216,13 @@ pub extern "C" fn hexglobe_adapter(out: *mut HgResult) -> i32 {
 }
 
 /// RGBA as a PNG file's bytes.
+///
+/// # Safety
+///
+/// `out` points to a result to write, and the buffer given is readable for
+/// the call.
 #[no_mangle]
-pub extern "C" fn hexglobe_png_encode(rgba: HgBuf, width: u32, height: u32, out: *mut HgResult) -> i32 {
+pub unsafe extern "C" fn hexglobe_png_encode(rgba: HgBuf, width: u32, height: u32, out: *mut HgResult) -> i32 {
     guarded(out, || {
         let px = rgba.bytes();
         if px.len() != 4 * width as usize * height as usize {
@@ -222,8 +241,13 @@ pub extern "C" fn hexglobe_png_encode(rgba: HgBuf, width: u32, height: u32, out:
 }
 
 /// A PNG file's bytes as RGBA.
+///
+/// # Safety
+///
+/// `out` points to a result to write, and the buffer given is readable for
+/// the call.
 #[no_mangle]
-pub extern "C" fn hexglobe_png_decode(file: HgBuf, out: *mut HgResult) -> i32 {
+pub unsafe extern "C" fn hexglobe_png_decode(file: HgBuf, out: *mut HgResult) -> i32 {
     guarded(out, || {
         let mut dec = png::Decoder::new(std::io::Cursor::new(file.bytes()));
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -245,19 +269,21 @@ pub extern "C" fn hexglobe_png_decode(file: HgBuf, out: *mut HgResult) -> i32 {
     })
 }
 
+/// Releases the bytes or the message of a result.
+///
+/// # Safety
+///
+/// `res` points to a result one of the functions above wrote, not released
+/// since.
 #[no_mangle]
-pub extern "C" fn hexglobe_free(res: *mut HgResult) {
-    let res = unsafe { &mut *res };
+pub unsafe extern "C" fn hexglobe_free(res: *mut HgResult) {
+    let res = &mut *res;
     if !res.data.is_null() {
-        unsafe {
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(res.data, res.len)));
-        }
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(res.data, res.len)));
         res.data = std::ptr::null_mut();
     }
     if !res.error.is_null() {
-        unsafe {
-            drop(CString::from_raw(res.error));
-        }
+        drop(CString::from_raw(res.error));
         res.error = std::ptr::null_mut();
     }
 }
